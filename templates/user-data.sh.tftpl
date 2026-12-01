@@ -1,0 +1,163 @@
+#!/bin/bash
+# satmux ground server bootstrap (Amazon Linux 2023, arm64).
+# Rendered by OpenTofu templatefile(). Shell variables are written without
+# braces here, so that they don't collide with template interpolation.
+set -euo pipefail
+exec > >(tee -a /var/log/satmux-bootstrap.log) 2>&1
+
+# --- swap: t4g.nano has 512 MiB of RAM, and dnf alone can use more than that -----
+# With no swap, a dnf metadata refresh OOM-kills satmux and systemd-resolved.
+if [ ! -f /swapfile ]; then
+  dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+  chmod 0600 /swapfile
+  mkswap /swapfile >/dev/null
+  echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+fi
+swapon /swapfile 2>/dev/null || true
+echo 'vm.swappiness = 10' > /etc/sysctl.d/80-swap.conf
+
+# --- satmux.py, pinned by commit and verified by checksum ---------------------
+install -d -m 0755 /opt/satmux
+curl -fsSL --retry 5 --retry-all-errors \
+  -o /opt/satmux/satmux.py.new \
+  "https://raw.githubusercontent.com/Th0rgal/satmux/${satmux_commit}/satmux.py"
+echo "${satmux_sha256}  /opt/satmux/satmux.py.new" | sha256sum -c -
+chmod 0644 /opt/satmux/satmux.py.new
+mv /opt/satmux/satmux.py.new /opt/satmux/satmux.py
+
+# --- kernel: BBR + fq, and room for satmux's 2 MiB socket buffers -------------
+echo tcp_bbr > /etc/modules-load.d/bbr.conf
+modprobe tcp_bbr
+cat > /etc/sysctl.d/90-satmux.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+net.ipv4.tcp_rmem = 4096 131072 4194304
+net.ipv4.tcp_wmem = 4096 65536 4194304
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+EOF
+sysctl --system >/dev/null
+
+# --- PSK: pulled from SSM Parameter Store on every boot -------------------------
+cat > /usr/local/sbin/satmux-fetch-psk <<'EOF'
+#!/bin/bash
+set -euo pipefail
+umask 077
+install -d -m 0700 /etc/satmux
+psk=$(aws ssm get-parameter --region "${region}" --name "${psk_param_name}" \
+  --with-decryption --query Parameter.Value --output text)
+[[ $psk =~ ^[0-9a-f]{64}$ ]] || { echo "PSK from SSM is malformed" >&2; exit 1; }
+printf 'SATMUX_PSK=%s\n' "$psk" > /etc/satmux/psk.env.new
+mv /etc/satmux/psk.env.new /etc/satmux/psk.env
+EOF
+chmod 0700 /usr/local/sbin/satmux-fetch-psk
+
+cat > /etc/systemd/system/satmux-psk.service <<'EOF'
+[Unit]
+Description=Fetch satmux PSK from SSM Parameter Store
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/satmux-fetch-psk
+Restart=on-failure
+RestartSec=5
+EOF
+
+# --- satmux server --------------------------------------------------------------
+cat > /etc/systemd/system/satmux.service <<'EOF'
+[Unit]
+Description=satmux ground server
+Requires=satmux-psk.service
+After=satmux-psk.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/satmux/psk.env
+ExecStart=/usr/bin/python3 -u /opt/satmux/satmux.py server --host 0.0.0.0 --port ${listen_port}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+# If memory runs out anyway, the OOM killer should pick something else first.
+OOMScoreAdjust=-800
+
+# The relay dials any host:port the client asks for. Anyone holding the PSK
+# must not be able to read instance-role credentials from IMDS through it.
+IPAddressDeny=169.254.169.254/32
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# --- weekly patch + reboot: Mondays 02:00 Mountain Time (America/Denver) -------
+# AL2023 locks dnf to the AMI's release version, so a plain `dnf upgrade`
+# would install almost nothing. --releasever=latest moves to the newest release.
+cat > /usr/local/sbin/satmux-patch <<'EOF'
+#!/bin/bash
+set -euo pipefail
+echo "patching: $(rpm -q system-release)"
+dnf -y --refresh --releasever=latest upgrade
+echo "patched: $(rpm -q system-release); rebooting"
+systemctl reboot
+EOF
+chmod 0700 /usr/local/sbin/satmux-patch
+
+cat > /etc/systemd/system/satmux-patch.service <<'EOF'
+[Unit]
+Description=Apply all OS updates, then reboot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/satmux-patch
+TimeoutStartSec=45min
+# On a memory crunch, kill dnf rather than satmux.
+OOMScoreAdjust=500
+EOF
+
+# Persistent=false: if the VM was stopped at 02:00, don't patch and reboot the
+# moment it next starts, which is probably right before a flight.
+cat > /etc/systemd/system/satmux-patch.timer <<'EOF'
+[Unit]
+Description=Weekly OS patch + reboot (Mon 02:00 America/Denver)
+
+[Timer]
+OnCalendar=Mon *-*-* 02:00:00 America/Denver
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now satmux-patch.timer
+systemctl enable --now satmux.service
+systemctl --no-pager status satmux.service || true
+echo "satmux bootstrap done"

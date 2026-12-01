@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Copyright 2026 Nicole Roy
+# SPDX-License-Identifier: Apache-2.0
+# Day-to-day control of the satmux ground VM. Run from anywhere.
+#
+#   ground up        start the VM, wait for it, print its public IP
+#   ground down      stop the VM (only the disk and Elastic IP are billed while stopped)
+#   ground status    instance state + IP
+#   ground ip        static public IP (Elastic IP)
+#   ground psk FILE  write the PSK to FILE (mode 600)
+#   ground client    run the local satmux client against the VM (foreground)
+#   ground check     verify the satmux port is reachable and answers
+#   ground shell     SSM Session Manager shell (needs session-manager-plugin)
+#   ground logs      tail satmux logs over SSM
+#   ground setup-mac write ~/.config/satmux/config.json + PSK to the login keychain (for Satmux.app)
+set -euo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SATMUX_DIR=${SATMUX_DIR:-$REPO/../satmux}
+
+out() { tofu -chdir="$REPO" output -raw "$1"; }
+
+ID=$(out instance_id)
+REGION=$(out region)
+PORT=$(out listen_port)
+# aws_profile may be null (default credential chain), and then `tofu output -raw` fails.
+AWS_PROFILE=${AWS_PROFILE:-$(out aws_profile 2>/dev/null || true)}
+[[ -n $AWS_PROFILE ]] && export AWS_PROFILE || unset AWS_PROFILE
+aws_() { aws --region "$REGION" "$@"; }
+
+ip() { out public_ip; }
+
+check() {
+  local host=$1
+  # The server sends a 32-byte nonce as soon as a carrier connects.
+  if python3 - "$host" "$PORT" <<'EOF'
+import socket, sys
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)
+s.settimeout(5)
+buf = b""
+while len(buf) < 32:
+    chunk = s.recv(32 - len(buf))
+    if not chunk:
+        break
+    buf += chunk
+sys.exit(0 if len(buf) == 32 else 1)
+EOF
+  then echo "satmux answering on $host:$PORT"; else echo "satmux NOT answering on $host:$PORT" >&2; return 1; fi
+}
+
+case ${1:-} in
+  up)
+    aws_ ec2 start-instances --instance-ids "$ID" >/dev/null
+    echo "starting $ID ..." >&2
+    aws_ ec2 wait instance-running --instance-ids "$ID"
+    host=$(ip)
+    for _ in $(seq 1 30); do check "$host" >/dev/null 2>&1 && break; sleep 3; done
+    check "$host" >&2
+    echo "$host"
+    ;;
+  down)
+    aws_ ec2 stop-instances --instance-ids "$ID" >/dev/null
+    echo "stopping $ID" >&2
+    ;;
+  status)
+    aws_ ec2 describe-instances --instance-ids "$ID" \
+      --query 'Reservations[0].Instances[0].[InstanceId,State.Name,InstanceType,PublicIpAddress]' \
+      --output text
+    ;;
+  ip) ip ;;
+  psk)
+    dest=${2:?usage: ground psk FILE}
+    (umask 077; out psk_hex > "$dest")
+    echo "wrote $dest" >&2
+    ;;
+  client)
+    host=$(ip)
+    SATMUX_PSK=$(out psk_hex) exec python3 "$SATMUX_DIR/satmux.py" client \
+      --host "$host" --port "$PORT" --carriers "${CARRIERS:-12}"
+    ;;
+  check) check "$(ip)" ;;
+  shell) aws_ ssm start-session --target "$ID" ;;
+  logs)
+    aws_ ssm start-session --target "$ID" \
+      --document-name AWS-StartInteractiveCommand \
+      --parameters command="sudo journalctl -u satmux -u satmux-psk -n 100 -f"
+    ;;
+  setup-mac)
+    py=${PYTHON:-$(command -v python3)}
+    dir=$(cd "$SATMUX_DIR" && pwd)
+    [[ -f $dir/satmux.py && -x $dir/bin/satmux-macos ]] || { echo "no satmux checkout at $dir (set SATMUX_DIR)" >&2; exit 1; }
+    install -d -m 0700 "$HOME/.config/satmux"
+    "$py" - "$HOME/.config/satmux/config.json" "$(ip)" "$PORT" "${CARRIERS:-12}" "$py" "$dir" <<'EOF'
+import json, sys
+path, host, port, carriers, python, satmux_dir = sys.argv[1:]
+with open(path, "w") as f:
+    json.dump({"host": host, "port": int(port), "carriers": int(carriers),
+               "python": python, "satmuxDir": satmux_dir}, f, indent=2)
+    f.write("\n")
+EOF
+    # Feed the command to `security -i` on stdin, so the PSK never shows up in argv.
+    printf 'add-generic-password -U -s satmux-psk -a psk -l "satmux PSK" -w %s\n' "$(out psk_hex)" | security -i >/dev/null
+    echo "wrote $HOME/.config/satmux/config.json and keychain item satmux-psk" >&2
+    ;;
+  *)
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

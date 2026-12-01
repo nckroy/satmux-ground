@@ -1,0 +1,9 @@
+satmux-ground
+Copyright 2026 Nicole Roy
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository does not include satmux itself. At boot, the ground VM
+downloads satmux.py from https://github.com/Th0rgal/satmux at a pinned commit,
+and the menu bar app runs the satmux.py in your local checkout. satmux is
+distributed under its own license (MIT) by its authors.

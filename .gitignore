@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.psk
+.terraform.tfstate.lock.info
+# Account-specific settings (account ID, profile)
+*.auto.tfvars
+terraform.tfvars
