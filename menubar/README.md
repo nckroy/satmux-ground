@@ -24,10 +24,34 @@ click puts everything back. It works with the ground VM that this repo deploys (
 
 ## Install
 
+Satmux needs a deployed ground VM and this repo's OpenTofu state on your Mac, so run setup first.
 From the repo root:
 
 ```bash
 bin/ground setup-mac          # writes the config and stores the PSK in your login keychain
+```
+
+Then either install a release, or build it yourself.
+
+### From a release
+
+Download `Satmux-<version>.zip` from the
+[Releases page](https://github.com/nckroy/satmux-ground/releases), check it, and install:
+
+```bash
+shasum -a 256 -c Satmux-1.0.0.zip.sha256
+ditto -x -k Satmux-1.0.0.zip ~/Applications
+open ~/Applications/Satmux.app
+```
+
+Release builds are universal (Apple silicon and Intel) and **ad-hoc signed, not notarized**. The
+first time you open one, macOS blocks it. Go to **System Settings → Privacy & Security**, click
+**Open Anyway** next to the Satmux message, and confirm. If you've verified the checksum, you can
+instead remove the quarantine flag: `xattr -dr com.apple.quarantine ~/Applications/Satmux.app`.
+
+### From source
+
+```bash
 menubar/build.sh install      # builds, signs (ad-hoc), installs to ~/Applications, launches
 ```
 
@@ -127,7 +151,8 @@ No carrier within 60 s:  stop the client ─▶ Error
 
 ```bash
 swift build -c release                                       # build the binary only
-./build.sh                                                   # build build/Satmux.app
+./build.sh                                                   # build build/Satmux.app (universal)
+./build.sh release                                           # + dist/Satmux-<version>.zip and .sha256
 .build/release/SatmuxBar --selftest                          # real on → off cycle, headless
 SATMUX_SELFTEST_KILL=1 .build/release/SatmuxBar --selftest   # kills the client while on; proxies must reset
 .build/release/SatmuxBar --render-status out.png 16 on       # preview the menu bar glyph (scale 16)
@@ -140,6 +165,8 @@ Both selftests change the Mac's proxy settings for a few seconds, and restore th
   The plane is the SF Symbol `airplane`; the satellite and signal arcs are paths. To update the
   logo above after changing the drawing, run
   `.build/release/SatmuxBar --render-icon assets/AppIcon.png 512`.
+- **Releasing**: bump `CFBundleShortVersionString` in `Info.plist`, then run `./build.sh release`.
+  Tag `app-v<version>`, then attach the zip and `.sha256` to a GitHub release.
 - **Signing**: `build.sh` assembles and signs the bundle in a temp directory, then copies it to
   `build/`. The repo lives in iCloud-synced `~/Documents`, and the sync layer adds Finder
   attributes to bundles there, which makes `codesign` fail.
@@ -150,7 +177,7 @@ Both selftests change the Mac's proxy settings for a few seconds, and restore th
 | `Sources/SatmuxBar/Satmux.swift` | Client process, state machine, routing on/off, crash handling |
 | `Sources/SatmuxBar/Config.swift` | Config file and keychain access |
 | `Sources/SatmuxBar/Icon.swift` | Menu bar glyph and app icon drawing |
-| `Info.plist` | Bundle metadata (`LSUIElement`: no Dock icon) |
+| `Info.plist` | Bundle metadata: `net.nicoleroy.satmux-bar`, version, `LSUIElement` (no Dock icon) |
 | `build.sh` | Bundle, icon set, ad-hoc signing, install |
 
 ## Uninstall

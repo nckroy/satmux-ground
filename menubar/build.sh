@@ -2,13 +2,16 @@
 # Copyright 2026 Nicole Roy
 # SPDX-License-Identifier: Apache-2.0
 # Builds Satmux.app (menu bar toggle for the local satmux client).
-#   ./build.sh            -> build/Satmux.app
+#   ./build.sh            -> build/Satmux.app (universal: arm64 + x86_64)
 #   ./build.sh install    -> also copies it to ~/Applications and launches it
+#   ./build.sh release    -> also writes dist/Satmux-<version>.zip and its .sha256
 set -euo pipefail
 cd "$(dirname "$0")"
 
-swift build -c release
-BIN=.build/release/SatmuxBar
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+ARCHS=(--arch arm64 --arch x86_64)
+swift build -c release "${ARCHS[@]}"
+BIN=$(swift build -c release "${ARCHS[@]}" --show-bin-path)/SatmuxBar
 # Stage outside the repo: ~/Documents is iCloud-synced, and its File Provider
 # keeps adding Finder xattrs to bundles there, which makes codesign fail.
 STAGE=$(mktemp -d)
@@ -35,7 +38,18 @@ xattr -cr "$APP"
 codesign --force --sign - --options runtime "$APP"
 codesign --verify --strict "$APP"
 rm -rf build/Satmux.app && mkdir -p build && ditto "$APP" build/Satmux.app
-echo "built build/Satmux.app"
+echo "built build/Satmux.app $VERSION ($(lipo -archs "$APP/Contents/MacOS/SatmuxBar"))"
+
+if [[ ${1:-} == release ]]; then
+  mkdir -p dist
+  ZIP=dist/Satmux-$VERSION.zip
+  rm -f "$ZIP" "$ZIP.sha256"
+  # ditto keeps the bundle structure and signature intact (plain zip can break them).
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+  (cd dist && shasum -a 256 "Satmux-$VERSION.zip" > "Satmux-$VERSION.zip.sha256")
+  echo "released $ZIP"
+  cat "$ZIP.sha256"
+fi
 
 if [[ ${1:-} == install ]]; then
   mkdir -p "$HOME/Applications"
